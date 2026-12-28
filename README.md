@@ -1,3 +1,7 @@
+"As long as you view macOS as Unix, you will only get what you've always got. I view macOS as Linux, and that's why I get what you see."
+
+
+
 # IntelReviveGPU — Intel Gen 10–12 on Hackintosh (Support Metal 3)
 
 ![macOS Tahoe Native Metal 3 Showcase](assets/showcase.png)
