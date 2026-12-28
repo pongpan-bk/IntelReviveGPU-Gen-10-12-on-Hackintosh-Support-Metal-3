@@ -140,3 +140,4 @@ bash tools/gpubundles/build-bundle.sh
 ## Credits
 
 Author: **pongpan-bk** — https://github.com/pongpan-bk/IntelReviveGPU-Gen-10-12-on-Hackintosh-Support-Metal-3
+facebook = je4bs
