@@ -1,10 +1,1 @@
-# Normalize build inputs to LF in both the index and the working tree.
-# Restored after 99ee0fe dropped this file, which let CRLF blobs into the tree
-# and tripped CI's "Reject CRLF in build inputs" gate on every push.
 * text=auto eol=lf
-# Archived evidence keeps its original bytes; CI's CRLF gate excludes these
-# trees as well, because they are reference dumps, not build inputs.
-docs/** -text
-archive/** -text
-from-kali/** -text
-from-windows/** -text
