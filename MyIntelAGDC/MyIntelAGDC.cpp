@@ -255,6 +255,7 @@ static unsigned    gAgdcNFB             = 0;
 static IOService  *gAgdcFBRef           = nullptr;   /* retained boot FB */
 static SInt64      gAgdcCmds            = 0;
 static SInt64      gAgdcUnsupported     = 0;
+static SInt64      gAgdcKnownFallback   = 0;   /* 0x941/0x3 explicitly classified */
 static int         gAgdcLastRefused     = 0;
 static int         gAgdcLogged          = 0;
 static SInt64      gAgdcClientSet       = 0;
@@ -407,7 +408,7 @@ IOReturn MyIntelAGDC::vendor_doDeviceAttribute(unsigned int cmd,
         MyAGDCVendorInfo *v = (MyAGDCVendorInfo *)out;
         bzero(v, sizeof *v);
         v->version     = 0x30000;
-        strlcpy(v->vendor, "Intel", sizeof v->vendor);
+        snprintf(v->vendor, sizeof v->vendor, "%s", "Intel");
         v->vendorID    = AGDC_VENDOR_ID;
         v->vendorClass = 2;
         return kIOReturnSuccess;
@@ -514,6 +515,31 @@ IOReturn MyIntelAGDC::vendor_doDeviceAttribute(unsigned int cmd,
         SInt64 k5 = OSAddAtomic64(1, &gAgdcK5Cmds) + 1;
         setProperty("AGDCK5Cmds", (unsigned long long)k5, 32);
         return kIOReturnSuccess;
+    }
+
+    /* ── 2026-12-31: explicitly classified known commands ─────────────
+     * cmd 0x0003 (in 0 B / out 4 B) and cmd 0x0941 (in/out 48 B; captured
+     * input all-zero) were the two codes in the unknown ring
+     * (AGDCUnsupportedCmd0=2369). The exact reply structs are not defined in
+     * the available AGDC reverse headers / PRM, so per the hardware-first rule
+     * we do NOT fabricate capability payloads. Preserve the previous
+     * kIOReturnUnsupported result that CoreDisplay already handles, but route
+     * them through a dedicated counter so the unknown-command alarm/ring stops
+     * tracking them. A future struct decode replaces this with a real reply. */
+    if (cmd == 3 || cmd == 0x941) {
+        const unsigned long need = (cmd == 3) ? 4ul : 48ul;
+        if (!out || !outSize || *outSize < need)
+            return kIOReturnBadArgument;
+        /* Never leak uninitialised reply bytes back to the caller. The struct
+         * semantics are unavailable, so the buffer is zeroed and the same
+         * kIOReturnUnsupported as before is preserved (oracle 2026-12-31). */
+        bzero(out, need);
+        *outSize = need;
+        SInt64 kf = OSAddAtomic64(1, &gAgdcKnownFallback) + 1;
+        setProperty("AGDCKnownFallback", (unsigned long long)kf, 32);
+        AGDCLOG("cmd %#x known safe-fallback (in=%lu out=%lu) -> Unsupported",
+                cmd, inSize, need);
+        return kIOReturnUnsupported;
     }
 
     /* Unknown commands — record last 2 in IORegistry ring so ioreg reveals

@@ -7,7 +7,7 @@
 	<key>CFBundleExecutable</key>
 	<string>MyIntelGPU</string>
 	<key>CFBundleGetInfoString</key>
-	<string>MyIntelGPU 5.0.464</string>
+	<string>MyIntelGPU 5.0.467</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.pongpan-bk.MyIntelGPU</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -17,11 +17,11 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>5.0.464</string>
+	<string>5.0.467</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>5.0.464</string>
+	<string>5.0.467</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>MyIntelGPU</key>
@@ -218,20 +218,10 @@
 			<string>MyIntelFramebuffer</string>
 			<key>IOMatchCategory</key>
 			<string>IOFramebuffer</string>
-			<key>IOPCIClassMatch</key>
-			<string>0x03000000&amp;0xff000000</string>
-			<key>IOPCIPrimaryMatch</key>
-			<string>0xa7ac8086</string>
-			<key>IOPCISecondaryMatch</key>
-			<string>0x192e1025</string>
 			<key>IOProbeScore</key>
 			<integer>20000</integer>
 			<key>IOProviderClass</key>
-			<string>IOPCIDevice</string>
-			<key>device-id</key>
-			<data>
-			rKcAAA==
-			</data>
+			<string>MyIntelGPU</string>
 			<key>framebuffer-patch-enable</key>
 			<integer>1</integer>
 		</dict>

@@ -181,15 +181,15 @@ LDFLAGS = -flto \
 # but the call sites remained, leaving 8 undefined C++ symbols in the kext.
 # A kext with unresolved externals is rejected by OSKext::load — the driver
 # silently never appears in kextstat (observed 2026-10-28). Kept restored.
-# Public build: core ring/GEM/VCS command engine is prebuilt in libmyintelcore.a
 SRC = MyIntelGPU.cpp IntelFramebuffer.cpp MyIntelFramebuffer.cpp \
       MyIntelAccelerator.cpp MyIntelMedia.cpp \
-      MyIntelGPUClient.cpp MyIntelVCSClient.cpp \
+      MyIntelRing.cpp MyIntelGEMBuffer.cpp MyIntelGPUClient.cpp \
+      MyIntelVCSCommand.cpp MyIntelVCSClient.cpp \
       MyIntelEDIDParser.cpp MyIntelNV12Planner.cpp
 OBJ = MyIntelGPU.o IntelFramebuffer.o MyIntelFramebuffer.o MyIntelMedia.o \
-      MyIntelAccelerator.o MyIntelGPUClient.o MyIntelVCSClient.o \
+      MyIntelAccelerator.o MyIntelRing.o MyIntelGEMBuffer.o MyIntelGPUClient.o \
+      MyIntelVCSCommand.o MyIntelVCSClient.o \
       MyIntelEDIDParser.o MyIntelNV12Planner.o
-CORE_LIB = libmyintelcore.a
 
 .PHONY: all clean install load unload lint format version strip_binary tools FORCE package-plugin myintel-decode myintel-play milestone-a-probe milestone-b-probe live-mtl-verify3 test-vcs-pipeline test-vdbox-source-guard vt-shim vdbox-app test-nv12-plane-regs test-sfc-bcs-commands test-vt-iosurface-bridge test-vadriver-slots test-ioaccel2-abi-layout verify-source-tests
 
@@ -216,17 +216,16 @@ all: $(TARGET).kext/Contents/MacOS/$(TARGET) $(MTL_PLUGIN_TARGET)
 	    rm -rf "$(TARGET).kext/Contents/PlugIns/MyIntelGPUMTLDriver.bundle"; \
 	fi
 
-# The Metal plugin is a userspace dylib: compile it from source so edits to
-# MyIntelGPUMTLDriver.mm actually take effect (before this rule the makefile
-# only ditto-copied a stale prebuilt binary, which silently discarded changes).
-MyIntelGPUMTLDriver.bundle/Contents/MacOS/MyIntelGPUMTLDriver: MyIntelGPUMTLDriver.mm MyIntelGPUMTLDriver.hpp tools/myintel_rcs3d.c tools/myintel_rcs3d.h tools/gpubundles/myintel_mtlb_parser.mm tools/gpubundles/myintel_mtlb_parser.h
+# The Metal plugin (5.0.468 canonical) is built by Metal3Bundle-New/build.sh.
+# Legacy 5.0.467 sources are archived under archive/bundle-5.0.467-legacy/.
+# This rule is OFF by default (MVCS_BUILD_MTL=0) and does NOT affect kext builds.
+MyIntelGPUMTLDriver.bundle/Contents/MacOS/MyIntelGPUMTLDriver:
+	@echo "  building canonical Metal3Bundle-New (5.0.468)..."
+	bash Metal3Bundle-New/build.sh
 	@mkdir -p MyIntelGPUMTLDriver.bundle/Contents/MacOS
-	$(CXX) -fobjc-arc -O2 -arch x86_64 -dynamiclib -fno-objc-arc-exceptions \
-	  -I. -I tools -I tools/gpubundles \
-	  -framework Metal -framework Foundation -framework IOKit \
-	  -install_name @rpath/MyIntelGPUMTLDriver \
-	  -o $@ MyIntelGPUMTLDriver.mm tools/myintel_rcs3d.c tools/gpubundles/myintel_mtlb_parser.mm
-	@echo "  compiled MyIntelGPUMTLDriver.bundle"
+	cp -f Metal3Bundle-New/build/MyIntelGPUMTLDriver.bundle/Contents/MacOS/MyIntelGPUMTLDriver $@
+	cp -f Metal3Bundle-New/Info.plist MyIntelGPUMTLDriver.bundle/Contents/Info.plist 2>/dev/null || true
+	@echo "  compiled MyIntelGPUMTLDriver.bundle (5.0.468)" 
 
 $(TARGET).kext/Contents/PlugIns/MyIntelGPUMTLDriver.bundle: MyIntelGPUMTLDriver.bundle/Contents/Info.plist \
                                                  MyIntelGPUMTLDriver.bundle/Contents/MacOS/MyIntelGPUMTLDriver
@@ -476,7 +475,7 @@ $(TARGET).kext/Contents/Info.plist: Info.plist FORCE
 
 $(TARGET).kext/Contents/MacOS/$(TARGET): $(OBJ) $(TARGET).kext/Contents/Info.plist
 	mkdir -p "$(TARGET).kext/Contents/MacOS"
-	$(CC) $(CXXFLAGS) $(LDFLAGS) -o "$@" $(OBJ) $(CORE_LIB) $(if $(wildcard $(KMOD_LIB)),$(KMOD_LIB))
+	$(CC) $(CXXFLAGS) $(LDFLAGS) -o "$@" $(OBJ) $(if $(wildcard $(KMOD_LIB)),$(KMOD_LIB))
 	strip -x -S "$@"
 	ls -la "$(TARGET).kext/Contents/MacOS/"
 	@actual=$$(stat -f%z "$@"); \
@@ -558,9 +557,9 @@ build/wtl/wtl_test: tools/wtl_test.c tools/wtl_runtime.c tools/wtl_runtime.h
 	@mkdir -p build/wtl
 	clang -std=c11 -O2 -arch x86_64 -Itools -o $@ tools/wtl_test.c tools/wtl_runtime.c -framework IOKit
 
-build/wtl/bundle_harness: tools/gpubundles/bundle_harness.mm
+build/wtl/bundle_harness: tools/gpubundles/bundle_harness.mm tools/gpubundles/myintel_mtlb_parser.mm tools/gpubundles/myintel_mtlb_parser.h
 	@mkdir -p build/wtl
-	clang++ -fobjc-arc -O2 -arch x86_64 -o $@ tools/gpubundles/bundle_harness.mm -framework Foundation -framework IOSurface -framework Metal
+	clang++ -fobjc-arc -O2 -arch x86_64 -I. -Itools -Itools/gpubundles -DMYINTEL_MTLB_PARSER_NO_OBJC -o $@ tools/gpubundles/bundle_harness.mm tools/gpubundles/myintel_mtlb_parser.mm -framework Foundation -framework IOSurface -framework Metal -framework CoreGraphics -framework CoreImage -framework IOKit
 
 build/wtl/xgdr_mtl_ctl: tools/xgdr_mtl_ctl.mm
 	@mkdir -p build/wtl

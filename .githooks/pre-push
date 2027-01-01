@@ -1,0 +1,49 @@
+#!/bin/bash
+# Repo-local pre-push gate. Install with: make install-hooks
+#
+# Hard gates: whitespace errors, source-test regressions.
+# Advisory: clang-format drift on changed files, clang-tidy availability.
+# Format is advisory because the checked-in sources are not yet clang-format
+# clean; promoting it to a hard gate would block every push.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+fail() {
+  printf '[pre-push] BLOCKED: %s\n' "$*" >&2
+  exit 1
+}
+
+printf '[pre-push] whitespace: git diff HEAD --check\n'
+git diff HEAD --check || fail 'whitespace errors in tracked changes'
+
+printf '[pre-push] tests: make verify-source-tests\n'
+make verify-source-tests || fail 'source tests failed'
+
+printf '[pre-push] format: advisory check on changed sources\n'
+clang_format=$(xcrun --find clang-format 2>/dev/null || true)
+if [ -z "$clang_format" ]; then
+  printf '[pre-push] format: SKIPPED (clang-format unavailable)\n'
+else
+  needs=0
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    [ -f "$file" ] || continue
+    if ! "$clang_format" --dry-run --Werror -style=file "$file" >/dev/null 2>&1; then
+      printf '[pre-push] format: %s needs clang-format\n' "$file"
+      needs=$((needs + 1))
+    fi
+  done < <(git diff --name-only --diff-filter=ACM HEAD -- \
+    '*.c' '*.cc' '*.cpp' '*.h' '*.hpp' '*.m' '*.mm' '*.metal')
+  if [ "$needs" -eq 0 ]; then
+    printf '[pre-push] format: clean\n'
+  else
+    printf '[pre-push] format: %s changed file(s) need formatting (advisory; make format)\n' "$needs"
+  fi
+fi
+
+if xcrun --find clang-tidy >/dev/null 2>&1 || command -v clang-tidy >/dev/null 2>&1; then
+  printf '[pre-push] lint: clang-tidy available; make lint remains advisory by design\n'
+else
+  printf '[pre-push] lint: SKIPPED (clang-tidy unavailable)\n'
+fi

@@ -79,6 +79,8 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/graphics/IOAccelerator.h>
+#include "MyIntelDisplayFamily.hpp"
+#include "MyIntelDisplayPipe.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <mach/kmod.h>
@@ -827,9 +829,9 @@ IOReturn MyIntelAccel::newUserClient(task_t owningTask, void *securityID, UInt32
  * touches the GPU's internals -- it only reads public properties.
  * ────────────────────────────────────────────────────────────────────── */
 enum {
-    kAccelPollMs      = 200,   /* poll period                        */
-    kAccelStablePolls = 8,     /* 8 * 200 ms = 1.6 s quiet window      */
-    kAccelMaxPolls    = 300    /* 60 s safety timeout                 */
+    kAccelPollMs      = 50,    /* poll period (fast publish before WS scan) */
+    kAccelStablePolls = 3,     /* 3 * 50 ms = 150 ms quiet window           */
+    kAccelMaxPolls    = 1200   /* 60 s safety timeout (scaled)              */
 };
 
 static thread_call_t  gAccelCall   = nullptr;
@@ -903,7 +905,21 @@ static void myAccelArm(void)
 #define kMyAccelGPUBundlePath "../../../Library/GPUBundles/MyIntelGPUMTLDriver"
 #define kMyAccelGPUPluginClass "MTLIGAccelDevice"
 
-class MyIntelAccelMTL : public IOAccelerator {
+/*
+ * MyIntelAccelMTL is the IOAccelerator node WindowServer/GPUWrangler discovers.
+ *
+ * 5.0.470: it now derives from the real family base IOGraphicsAccelerator2 so
+ * the IOAccelDisplayMachine / IOAccelDisplayPipe classes can be owned by this
+ * node (the family display ABI is hard-wired to an IOGraphicsAccelerator2
+ * pointer).  GPU command submission still uses the private 'XGDR'/type-5
+ * user-client bridge below -- the family GL/CL/context/resource stack is not
+ * used -- so the 17 pure-virtual family factories are safe minimal stubs.
+ * The heavy IOGraphicsAccelerator2::start is deliberately NOT called: the
+ * working IOService/IOAccelerator start path is retained, and the display
+ * machine/pipe are brought up manually from a deferred normal thread
+ * (MyIntelDisplayPipeBoot), matching the proven IrisXe hand-off sequence.
+ */
+class MyIntelAccelMTL : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(MyIntelAccelMTL)
 
 public:
@@ -916,12 +932,63 @@ public:
     void             setPluginArmed(bool armed);
     bool             isPluginArmed(void) const;
 
+    /* Slots 270/271 are NOT exported by IOAcceleratorFamily2 (per the
+     * reconstructed ABI), so they must be defined in this kext. */
+    virtual uint64_t tmpTotalVRAM() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual uint64_t totalTextureMemory() APPLE_KEXT_OVERRIDE { return 0; }
+
+    /* ---- IOGraphicsAccelerator2 required pure-virtual surface (17) ---- */
+    virtual MY_DP_SLOT_RET getStampMemory(unsigned int *idx) APPLE_KEXT_OVERRIDE
+    { if (idx) *idx = 0; return 0; }
+    virtual MY_DP_SLOT_RET newEventMachine() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual MY_DP_SLOT_RET createUserGPUTask() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual void populateAccelConfig(IOAccelConfig *cfg) APPLE_KEXT_OVERRIDE
+    {
+        /* Same minimal capability block the reference ports hand the family;
+         * the display-only path reads only a few of these fields. */
+        if (!cfg) return;
+        UInt8 *c = reinterpret_cast<UInt8 *>(cfg);
+        *(const char **)(c + 0x00) = "Intel Gen12 Iris Xe (MyIntel thin bridge)";
+        *(UInt32 *)(c + 0x08) = 0x480000u;
+        *(UInt64 *)(c + 0x0c) = 7;
+        *(UInt64 *)(c + 0x14) = 0x2000000000ULL;
+        *(UInt64 *)(c + 0x20) = 0x40000000ULL;
+        *(UInt64 *)(c + 0x28) = 0x100000000008ULL;
+        *(UInt32 *)(c + 0x30) = 0x40004000u;
+        *(UInt8  *)(c + 0x47) = 1;
+        *(UInt32 *)(c + 0x5c) = 4;
+        *(UInt32 *)(c + 0x64) = 2;
+        *(UInt64 *)(c + 0x68) = 0x10000000aULL;
+    }
+    virtual bool configureDevice(IOPCIDevice *pci) APPLE_KEXT_OVERRIDE
+    { (void)pci; return true; } /* MyIntelGPU.kext owns PCI/BAR/bus-master */
+    virtual void teardownDevice(IOPCIDevice *pci) APPLE_KEXT_OVERRIDE { (void)pci; }
+    virtual MY_DP_SLOT_RET createKernelGPUTask() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual MY_DP_SLOT_RET newDisplayMachine() APPLE_KEXT_OVERRIDE
+    { return (MY_DP_SLOT_RET)MyIntelDisplayMachineCreate(this); }
+    virtual MY_DP_SLOT_RET newGLContext() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual MY_DP_SLOT_RET newCLContext() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual MY_DP_SLOT_RET newSurface() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual MY_DP_SLOT_RET new2DContext() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual MY_DP_SLOT_RET newVideoContext() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual MY_DP_SLOT_RET newSysMemory() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual MY_DP_SLOT_RET newVidMemory() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual MY_DP_SLOT_RET newResource() APPLE_KEXT_OVERRIDE { return 0; }
+    virtual MY_DP_SLOT_RET newMemoryMap() APPLE_KEXT_OVERRIDE { return 0; }
+
+    /* Display pipe factory (slot 291): family found_framebuffer() calls this. */
+    virtual OSObject *createDisplayPipe(IOFramebuffer *fb,
+                                        unsigned int index) APPLE_KEXT_OVERRIDE
+    { return MyIntelDisplayPipeCreate(this, nullptr, fb, index); }
+    virtual OSObject *newDisplayPipe() APPLE_KEXT_OVERRIDE { return nullptr; }
+
 private:
     OSDictionary *makePerformanceStatistics(void) const;
+    UInt8     fAppleTailGuard[512]; /* absorb any Tahoe family ivar growth */
     IOAccelID fAccelID;
-    bool   fAccelIDValid;
+    bool      fAccelIDValid;
 };
-OSDefineMetaClassAndStructors(MyIntelAccelMTL, IOAccelerator)
+OSDefineMetaClassAndStructors(MyIntelAccelMTL, IOGraphicsAccelerator2)
 
 static MyIntelAccelMTL *gAccelMtl = nullptr;
 
@@ -970,7 +1037,21 @@ bool MyIntelAccelMTL::start(IOService *provider)
     OSData *dd = OSData::withBytes(&did, sizeof(did));
     if (dd) { setProperty("device-id", dd); dd->release(); }
 
+    /* Stats.app GPU.framework InfoReader reads IOPCIPrimaryMatch/IOPCIMatch
+     * (string) from the IOAccelerator node and uses them to resolve the PCI
+     * GPU identity; missing these causes it to treat PerformanceStatistics as
+     * unavailable and show 0% even when the dict is populated and changing.
+     * Format matches macOS PCI primary-match convention: 0x<DEVID><VENDID>. */
+    setProperty("IOPCIPrimaryMatch", "0xA7AC8086");
+    setProperty("IOPCIMatch", "0xA7AC8086");
+    setProperty("IOClass", "MyIntelAccelMTL");
+    setProperty("IOAcceleratorClassName", "MyIntelAccelMTL");
+    setProperty("IOPrimaryMatchingProperty", "IOPCIPrimaryMatch");
+
     setProperty("IOMatchCategory", "IOAccelerator");
+    /* 5.0.471: keep IOGLBundleName OFF by default to match le-pre-462
+     * (no GL renderer bundle claim from this node unless explicitly needed). */
+    // setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
     setProperty("IOAccelRevision", 2ULL, 32);
     setProperty("IOAccelIndex", 0ULL, 32);
     setProperty("MetalPluginClassName", kMyAccelGPUPluginClass);
@@ -979,9 +1060,20 @@ bool MyIntelAccelMTL::start(IOService *provider)
     /* Mode 1 withholds MetalPluginName at boot so WindowServer comes up cleanly;
      * Mode 2 publishes MetalPluginName immediately. */
     setPluginArmed(gAccelMtlMode >= 2);
-    ACCELLOG("MTL node started (accelID=%s%u, bootMode=%d, armed=%d)",
+
+    /* 5.0.470: tell WindowServer/CoreDisplay this accelerator owns modern
+     * display pipes.  Published before registerService() so the very first
+     * GPUWrangler/IOPresentment scan sees it. */
+    MyIntelDisplayPipePublishCapabilities(this);
+
+    /* Deferred, thread-based framebuffer -> display-machine hand-off (never
+     * done inline in start/IOKit matching: the reference ports froze there). */
+    MyIntelDisplayPipeBoot(this);
+
+    ACCELLOG("MTL node started (accelID=%s%u, bootMode=%d, armed=%d, dp=%d)",
              fAccelIDValid ? "" : "invalid/", (unsigned)fAccelID,
-             gAccelMtlMode, gAccelMtlMode >= 2 ? 1 : 0);
+             gAccelMtlMode, gAccelMtlMode >= 2 ? 1 : 0,
+             MyIntelDisplayPipeEnabled());
     return true;
 }
 

@@ -910,13 +910,17 @@ void MyIntelFramebuffer::publishIORegistryProperties(void) {
     {
         char accelPath[512] = {0};
         bool havePath = false;
-        /* The accelerator node is a fixed child of our provider:
-         * <provider path>/MyIntelAccelerator (it may not exist yet at t+3s,
-         * the path is still the one it will occupy). */
+        /* The accelerator node is a fixed child of our provider. On the
+         * THIN_BRIDGE=1 / MyIntelAccel.kext architecture the live IOAccelerator
+         * is "MyIntelAccelMTL" (class MyIntelAccelMTL; it publishes
+         * IOAccelIndex=0 / IOAccelRevision=2). The old "/MyIntelAccelerator"
+         * name does not exist in the IORegistry (verified 2026-12-31 via ioreg
+         * under MyIntelGPU). It may not exist yet at t+3s; the path is still the
+         * deterministic one it will occupy. */
         int pathLen = sizeof(accelPath);
         if (fGPU && fGPU->getPath(accelPath, &pathLen, gIOServicePlane)) {
             int used = (int)strlen(accelPath);
-            snprintf(accelPath + used, (size_t)(sizeof(accelPath) - (size_t)used), "/MyIntelAccelerator");
+            snprintf(accelPath + used, (size_t)(sizeof(accelPath) - (size_t)used), "/MyIntelAccelMTL");
             havePath = true;
         }
         if (havePath) {

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>MyIntelGPUMTLDriver</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.pongpan-bk.MyIntelGPUMTLDriver</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>MyIntelGPUMTLDriver</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>6.1.2</string>
+	<key>CFBundleVersion</key>
+	<string>6.1.2</string>
+	<key>IOMatchCategory</key>
+	<string>IOAccelerator</string>
+	<key>IOProviderClass</key>
+	<string>IOAccelerator</string>
+	<key>MetalPluginClassName</key>
+	<string>MTLIGAccelDevice</string>
+	<key>NSPrincipalClass</key>
+	<string>MTLIGAccelDevice</string>
+</dict>
+</plist>

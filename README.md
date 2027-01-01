@@ -1,138 +1,209 @@
-# IntelReviveGPU — Intel Gen 10–12 on Hackintosh (Support Metal 3)
+# MyIntelGPU — Native Intel Gen 10–12 iGPU Driver for Hackintosh
 
-![macOS Tahoe Native Metal 3 Showcase](assets/showcase.png)
+> *"As long as you view macOS as Unix, you will only get what you've always got. I view macOS as Linux, and that's why I get what you see."*
 
-Native **Metal 3** hardware acceleration (`MyIntelGPUMTLDriver.bundle`), **UI backdrop blur transparency**, **VDBOX H.264 / HEVC hardware video decode**, and **live GPU telemetry** for Intel Iris Xe Gen 12 (`0xA7AC` Raptor Lake-U) on **macOS Tahoe 26.7.x**.
+Standalone macOS IOKit kernel extension that drives Intel Gen 10–12 integrated GPUs
+(Xe-LP / Raptor Lake-U, e.g. `8086:A7AC` — Core 5 120U, 80 EU) — hardware Apple
+never shipped a driver for.
 
-## Components Included (v5.0.464)
-- `MyIntelGPU` + `libmyintelcore.a`: Core Gen12 i915 display, ring (`RCS0` / `BCS0` / `VCS0`), GEM, and telemetry bridge.
-- `MyIntelAGDC` & `MyIntelAccel`: Display controller & IOKit Metal accelerator kexts.
-- `MyIntelGPUMTLDriver.mm`: Userspace Metal 3 hardware driver bundle source.
-- `myintel-decode.c`: Hardware VDBOX video decode verification utility.
+**OpenCore boots macOS; it does not inject MyIntelGPU.kext.** The active config
+has no MyIntelGPU or WhateverGreen entry in `Kernel -> Add`; the native driver
+loads separately from `/Library/Extensions`.
 
-## Live Hardware & Metal 3 CLI Verification (macOS Tahoe 26.7.5 — Intel Iris Xe `0xA7AC`)
+> **Bundle ID:** `com.pongpan-bk.MyIntelGPU`
+> **Hardware target:** Intel Core 5 120U / `8086:A7AC` · macOS runtime evidence is recorded in `WORK_MEMORY.md`
 
-Real sequential CLI proofs captured on a live system (probes run one at a time). Full sanitized transcript: [`docs/CLI_VERIFICATION_LOG.md`](docs/CLI_VERIFICATION_LOG.md).
+## Native Metal 3 (Tahoe 26.7.3) — Live
 
-| Check | Result |
+This branch also carries the live **macOS Tahoe 26.7.3 Native Metal 3** thin-bridge
+stack for the same Raptor Lake-U iGPU (`Intel Iris Xe 4096 MB`):
+
+- **Zero GPU boot-args required** for the normal boot path; cold boot reaches `state=2 (ARMED)`.
+- `MyIntelGPU` + `MyIntelAGDC` + `MyIntelAccel` thin bridge (`THIN_BRIDGE=1`) remains intact.
+- Real `RCS0` + `BCS0` silicon execution (render + blit) through the driver/Metal bundle path.
+- `VFX` / `RenderBox` / `CARenderer` support proven by the in-tree ABI/audit probes (`57/57`, `RCS0 ESR = 0x00000000`).
+- Live `PerformanceStatistics` IOKit telemetry for macOS `Stats.app` / Activity Monitor (device/renderer/blitter utilization + GEM memory counters) published by the GPU/accelerator nodes (activates on next normal boot after installing the rebuilt kext).
+- Architecture deep-dive: [`docs/METAL3_GEN12_ARCHITECTURE.md`](docs/METAL3_GEN12_ARCHITECTURE.md)
+- InsanelyMac: <https://www.insanelymac.com/forum/topic/363106-intel-revive-project/>
+
+### Metal bundle layout (2026-12-30)
+
+- **Canonical (5.0.468, GEM Slab Pool + compute sel 29 fix):** `Metal3Bundle-New/` (`build.sh`, `verify.sh`, `src/`, `tests/`). Build: `bash Metal3Bundle-New/build.sh` (or wrapper `tools/gpubundles/build-bundle.sh`).
+- **Legacy archived (5.0.467):** `archive/bundle-5.0.467-legacy/` (root mm/hpp + old builder). Read-only reference only.
+- **Local binary backup (not in git):** `archive/local-backups/` (gitignored). Live installed bundle: `/Library/GPUBundles/MyIntelGPUMTLDriver.bundle` (5.0.468).
+
+## Status
+
+> **Authoritative closure record: [`docs/PROJECT-CLOSEOUT.md`](docs/PROJECT-CLOSEOUT.md).**
+> It carries the verified capability table, the HEVC verdict, ranked open issues, and
+> the exact repro commands. This table is a summary; when they disagree, that file wins.
+
+| Layer | Status |
 |---|---|
-| macOS / GPU identity | macOS 26.7.5 (25G450), Intel Iris Xe Graphics `0xA7AC`, **Metal Support: Metal 3** |
-| Kexts loaded | `MyIntelGPU` / `MyIntelAGDC` / `MyIntelAccel` **5.0.464** |
-| Metal device / gate | `xgdr_mtl_ctl on` → `state=2 ARMED`, `MTLCopyAllDevices=1` (Intel Iris Xe 80EU) |
-| ABI / ring harness | `m3_mtl_abi_audit` → `0 required missing -> PASS`; `bundle_harness` → `RESULT: PASS` (xgdr/mtlb/createDevice/bcs0) |
-| CoreDisplay probe | `/var/tmp/m3_coredisplay_probe` → **`PASS=9 FAIL=0`** (gate restored to ARMED after probe) |
-| CAMetalLayer bench | **90/90** frames, `badStatus=0 badClearPx=0 badSpritePx=0`, `clearUsedBCS=YES copyUsedBCS=YES` |
-| Live GPU telemetry | `PerformanceStatistics` sampled under load: `GPU Activity(%)=58`, `Renderer/Blitter Utilization %=58`, VRAM used/free reported |
-| 1000-frame stress | `frames_completed=1000/1000`, `badPx=0`, `esr_sampled_zero=yes`, **`RESULT=PASS`** |
-| VDBOX decode | H.264 + HEVC P010 hardware decode **PASS** (golden MD5 match) |
+| PCI setup / MMIO (BAR0 regs / BAR2 aperture) | ✅ |
+| Display / IOFramebuffer (1920x1080 FHD, backlight) | ⚠️ historical W2-1 work; disabled in the supplied boot-arg capture |
+| RCS / BCS / VCS rings + execlists submission | ✅ — BCS pending-queue wedge FIXED (`bf61af7`) and validated 100/100 post-reboot (4.4.267); see closeout §2 |
+| PPGTT identity mapping (GEM buffers) | ✅ |
+| Media engine topology (Raptor Lake-U whitelist: VCS0 + VCS2 + VECS0) | ✅ — enumeration only; VECS0 has no submission path |
+| VCS0 H.264 hardware decode (VDBOX writes NV12 pixels) | ✅ **proven** — frame0 `d88b9dc9…` and 30-frame `c28f37eb…` bit-exact vs `golden_ubuntu-all30f.nv12`, re-verified 2026-11-10 on kext 4.4.267, post-reboot (`tools/verify-pipes.sh`) |
+| VCS0 HEVC 10-bit decode (HCP/P010) | ❌ **not a decode** — closure verdict: AU0 does not complete on the current boot (`rc=-2`/`rc=-3`, HCP_SLICE_STATE stall `IPEHR=0x7394000B`); historical frame0 parity is not reproducible |
+| NV12 de-tile (`myintel-decode`) | ⚠️ width-128 geometry bit-exact; `--detile-wide` is opt-in only (720p Y IDR exact, 720p chroma and 1080p wrong) |
+| VCS2 submission path (hardware instance 2, separate ring/context/reset) | ⚠️ implemented; target-hardware decode validation pending |
+| GEM / ring / VCS IOUserClient selectors | ✅ — see `myintel_vcs_user.h`; no ExecBatch / WaitBatch / RingStatus selectors |
+| GPU render (Native Metal 3 thin bridge) | ✅ live on Tahoe 26.7.3 (RCS0+BCS0, VFX/RenderBox/CARenderer); see Metal 3 section above |
 
-### System / kext identity
-```text
-$ sw_vers
-ProductName:		macOS
-ProductVersion:		26.7.5
-BuildVersion:		25G450
+## Hardware decode proof
 
-$ kextstat | grep -E "MyIntelGPU|MyIntelAGDC|MyIntelAccel"
-  128    0 0xffffff7f96dcc000 0x1d450    0x1d450    com.pongpan-bk.MyIntelGPU (5.0.464) 677D30CE-FBB9-3784-8096-AB390690628C <127 122 99 19 9 7 6 3 1>
-  160    0 0xffffff7f96dc1000 0x1e7a     0x1e7a     com.pongpan-bk.MyIntelAGDC (5.0.464) 0FD51C48-DB00-3EB4-97F6-2C3E4071B996 <136 7 6 3 1>
-  161    0 0xffffff7f96dc5000 0x34e1     0x34e1     com.pongpan-bk.MyIntelAccel (5.0.464) CD876977-2306-3089-8B98-02E57FF59459 <127 9 7 6 3 1>
+```
+[READBACK] probe=20480 poison(0xA5)=2147 zero=0 other=18333
+[READBACK] => HW เขียนพิกเซลจริง! decode สำเร็จ
+[SRC-COHERENCE] aperture vs CPU (12288 bytes): MATCH ✅
+[PIPELINE] scratch: 524283/524288 bytes changed ← VDBOX เขียน!
+[DUMP] wrote 20480 bytes (tiled surface); de-tiled frame0 MD5 matches golden
 ```
 
-### Metal gate + ABI/harness
+This QuickCheck was run with kext **4.4.224**: frame0 de-tiled MD5
+`d88b9dc932dc352bde154493905c8c5d` matched the golden exactly. A later
+diagnostic reports 4.4.225 loaded but does not repeat this decode/readback test.
+**Gate re-verified post-reboot:** on 2026-11-10, kext 4.4.267 reproduced
+frame0 `d88b9dc9…` and 30-frame `c28f37eb…` through `tools/verify-decode.sh`
+(exit 0), and `verify-pipes.sh`'s H.264/BCS checks pass (the 720p leg is
+engine-flaky on this boot — see `docs/PROJECT-CLOSEOUT.md`).
+The verified decode proof above is for VCS0. VCS2 has a separate submission
+selector (`kMyVCSSubmitVCS2Workload`), LRC ring-drain wait, diagnostics, and reset;
+the same pixel-readback test must be run independently before claiming VCS2 works.
+VECS0 is enumerated but has no command-submission path yet. The kext speaks the
+Intel MFX command set directly to the VDBOX engine via the VCS ring — bypassing
+VideoToolbox entirely. Apple's private IOGPU protocol is
+undocumented, and Apple never wrote a Gen12 driver, so the KBL/Gen9 spoof route is
+a crash generator, not a shortcut.
+
+Golden reference dumps from Linux `i915` and the Windows Intel driver live in
+`ubuntu-gold/` (register dumps, NV12 frames, MD5 manifest).
+
+The kext does not advertise Metal, display-pipe, or codec support to macOS:
+the diagnostic accelerator and direct VCS decode proof are not implementations
+of those user-space APIs. Media topology is limited to the upstream ADL-P/RPL-U
+engines supported by this code path; unvalidated engine instances remain
+disabled.
+
+The supplied 2026-11-03 Metal smoke log reports no Metal keys on the IOAccelerator
+node. A WindowServer VM map containing Metal framework libraries is not evidence
+that this GPU is selected as a Metal device. The accompanying diagnostics also
+show QuartzCore synchronization/fence timeouts and the framebuffer path skipped
+in GPU-only mode; these are not evidence of a working desktop-rendering path.
+
+## Boot-args (actual OpenCore config, verified 2026-11-09)
+
+The real boot config is on the external USB stick (`/Volumes/EFI-MAIN`, disk2s1); the internal NVMe ESP (`disk0s1`, Windows 11 side) must not be edited. `config.plist`
+(2026-11-08 22:54, boots macOS) carries:
+
 ```text
-$ ./build/wtl/xgdr_mtl_ctl on
-xgdr cmd 0x48 (on): kr=0x0 errno=0 state=2 -> ARMED (MetalPluginName published)
-MTLCopyAllDevices count: 1
-  [0] Intel Iris Xe 80EU (MTLIGAccelDevice)
-
-$ ./build/m3_mtl_abi_audit
-...
-RESULT: 0 required method(s) with no implementation and no forwarding -> PASS
-
-$ ./build/wtl/bundle_harness
-...
-RESULT: PASS
+-v alcid=13 -lilubetaall amfi_get_out_of_my_way=1 keepsyms=1 myintelaccel=1 myintelgtirq=1
 ```
 
-### CoreDisplay Metal pipeline probe (9/9)
-```text
-$ /var/tmp/m3_coredisplay_probe
-...
-[GATE 1920x1080 < 10 ms] ColorFill=15.20 FAIL · TextureCopy=4.03 PASS · GPUPass=7.64 PASS
-=== summary: PASS=9 FAIL=0 N/A=0 ===
+with CSRs fully disabled and SecureBootModel `Disabled`; `myintelaccel=1` IS
+active in the real boot. OpenCore does not inject MyIntelGPU or
+WhateverGreen; the kext loads from `/Library/Extensions` after a reboot
+(`kmutil install --volume-root /`). `myinteldisplaypipe` is not a boot
+argument parsed by this driver.
 
-$ ./build/wtl/xgdr_mtl_ctl on   # restored immediately after probe
-xgdr cmd 0x48 (on): kr=0x0 errno=0 state=2 -> ARMED (MetalPluginName published)
-MTLCopyAllDevices count: 1
-  [0] Intel Iris Xe 80EU (MTLIGAccelDevice)
-```
+> The diagnostic IOAccelerator option `myintelaccel=1` does not expose a working
+> Metal/GVA or VideoToolbox implementation; do not infer those capabilities from
+> the boot configuration or an `IntelMediaCapable` property.
 
-### CAMetalLayer benchmark + live GPU telemetry
-```text
-$ ./build/wtl/cametallayer_probe --bench
-2026-12-28 18:15:02.719 cametallayer_probe[5595:79014] [MyIntelGPUMTLDevice] filled NULL _device_dispatch_queue with a real queue
-2026-12-28 18:15:02.720 cametallayer_probe[5595:79014] [MyIntelGPUMTLDevice] filled NULL _device_pool_cleanup_queue with a real queue
-2026-12-28 18:15:02.720 cametallayer_probe[5595:79014] [MyIntelGPUMTLDevice] filled NULL _device_pool_cleanup_source
-[MyIntelGPUMTLDevice] newCommandQueue -> real queue (Gen12 BCS path)
-Default Metal Device: Intel Iris Xe 80EU (MTLIGAccelDevice)
-bench config: frames=90 clear=YES copy=YES
-BENCHMARK 90/90 FRAMES: elapsed=3.49s avgFPS=25.8 avgWaitMs=3.0 clearUsedBCS=YES copyUsedBCS=YES cornerPx=0xfffd2f52 firstSpritePx=0xffffffff lastSpritePx=0xffffffff badStatus=0 badClearPx=0 badSpritePx=0
-
-$ ioreg -r -c MyIntelGPU -d 1 | grep PerformanceStatistics
-"PerformanceStatistics" = {"Tiler Utilization %"=0,"Renderer Utilization %"=58,"Alloc system memory"=268435456,"GPU Activity(%)"=58,"vramFreeBytes"=183635968,"Core Clock(MHz)"=200,"Device Utilization %"=58,"vramUsedBytes"=84799488,"Blitter Utilization %"=58,"In use system memory"=84799488}
-```
-
-### 1000-frame stress + VDBOX decode
-```text
-$ ./build/m3_stress_1000f
-...
-frames_completed=1000 frames_target=1000
-badPx=0 badStatus=0 bcs_submit_fail=0 bcs_wait_fail=0
-esr_sampled_zero=yes esr_na=no
-RESULT=PASS
-
-$ bash tools/verify-decode.sh
-PASS  h264-frame0  18432 bytes
-PASS  h264-30f  552960 bytes
-PASS  hevc-frame0-p010  linear_md5=c919650d7692d539e2b5d4d1b2b6c648
-md5:
-MD5 (/private/tmp/opencode/myintel-verify/h264-frame0.nv12) = d88b9dc932dc352bde154493905c8c5d
-MD5 (/private/tmp/opencode/myintel-verify/h264-30f.nv12) = c28f37eb255484806228493a86c47c20
-MD5 (/private/tmp/opencode/myintel-verify/hevc-frame0.linear.p010) = c919650d7692d539e2b5d4d1b2b6c648
-
-$ ./build/wtl/xgdr_mtl_ctl status
-xgdr cmd 0x48 (status): kr=0x0 errno=0 state=2 -> ARMED (MetalPluginName published)
-MTLCopyAllDevices count: 1
-  [0] Intel Iris Xe 80EU (MTLIGAccelDevice)
-```
-
-## Build (standalone)
-
-Requirements: macOS + Xcode Command Line Tools + MacKernelSDK (or Xcode kernel headers).
+## Build
 
 ```bash
-# main kext (public build links prebuilt libmyintelcore.a)
-export KERNEL_SDK_DIR=/path/to/MacKernelSDK
-make clean && make -j4
-
-# companion kexts
-make -C MyIntelAGDC KERNEL_SDK_DIR="$KERNEL_SDK_DIR"
-make -C MyIntelAccel KERNEL_SDK_DIR="$KERNEL_SDK_DIR"
-
-# Metal GPUBundle (userspace, optional)
-bash tools/gpubundles/build-bundle.sh
+make KERNEL_SDK_DIR=/Users/ppbk/Documents/MacKernelSDK -j$(sysctl -n hw.ncpu)
 ```
 
-## Installation (manual / Hackintosh)
+For the standalone H.264/HEVC userspace frontend:
 
-1. Copy `MyIntelGPU.kext`, `MyIntelAGDC.kext`, `MyIntelAccel.kext` to `/Library/Extensions/` (or EFI/OC/Kexts as appropriate for your setup).
-2. Copy `MyIntelGPUMTLDriver.bundle` to `/Library/GPUBundles/` (when using the Metal plugin path).
-3. Rebuild kernel cache / snapshot as required by your bootloader, then reboot.
-4. Verify: `kextstat | grep MyIntel` and `./build/wtl/xgdr_mtl_ctl status`.
+```bash
+make myintel-decode
+./build/myintel-decode/myintel-decode in.h264 out.nv12 --codec h264 \
+  --golden /Users/ppbk/Documents/from-kali/ubuntu-igpu-20261016-025703/golden_ubuntu-all30f.nv12
+./build/myintel-decode/myintel-decode in.hevc out.p010 --codec hevc --no-detile
+```
 
-> This project targets Intel Gen 10–12 (tested on Raptor Lake-U Iris Xe `0xA7AC`). Use at your own risk.
+Frames are buffered by `picOrderCnt` before writing, so the output is in
+presentation order and compares frame-for-frame against a reference decoder's
+dump.
 
-## Credits
+De-tiling defaults to width 128, the only fully verified geometry. `--detile-wide`
+selects the generalized Gen12 4KB-tile walk; it is verified bit-exact for the 720p
+Y plane on the IDR frame only, warns on use, and must not become the default until
+720p chroma and 1080p also match (`docs/PROJECT-CLOSEOUT.md` §issues 5–6).
 
-Author: **pongpan-bk** — https://github.com/pongpan-bk/IntelReviveGPU-Gen-10-12-on-Hackintosh-Support-Metal-3
+## Deploy (L/E only — never OpenCore)
+
+Use the repository's `บิ้วMyIntelGPU-AllInOne.fixed` script for staged build,
+backup/restore, signing, kernel-cache installation, and failure handling. Do not
+hand-roll an `/Library/Extensions` replacement or add this kext to OpenCore
+`Kernel -> Add`. Keep a bootable rescue path before any risky boot-args change.
+
+## Test
+
+VCS decode harness (proves VDBOX writes real pixels):
+
+```bash
+clang++ -x objective-c++ -std=c++14 -O2 \
+  -framework IOKit -framework CoreFoundation -framework Foundation \
+  test_submit_vcs.m MyIntelVCSCommand.cpp -o /tmp/vcs_test_harness
+/tmp/vcs_test_harness test_clip.h264 /tmp/vcs_test_out.nv12
+```
+
+The existing harness submits to VCS0 (selector 6). It is not a VCS2 test.
+To validate VCS2 independently, an equivalent harness must submit the same
+command stream with selector 17, wait with selector 21, capture selector 19
+diagnostics, and verify both that LRC head reaches tail without ESR bit 0 and
+that the destination NV12 buffer changes from its poison pattern.
+The checked-in harness is an older snapshot; the canonical harness at
+`/Users/ppbk/Documents/src/VCSMediaHarness` contains newer MFX debug controls.
+
+## Client APIs (IOUserClient selectors)
+
+`MyIntelVCSClient` selectors:
+
+| Sel | Purpose |
+|---|---|---|
+| 0–16 | VCS0-side GEM/VCS operations | includes submit (6), reset (10), diagnostics (11), external mapping (12), decoder config (13), detile (14), HuC/GuC (15–16) |
+| 17–21 | VCS2 operations | submit, reset, diagnostics, context info, wait |
+
+`MyIntelGPUClient` selectors:
+
+| Sel | Purpose |
+|---|---|
+| 0–11 | GEM/ring/readback/dirty-ring operations |
+| 20–25 | accelerator step path; selector 23 is unsupported, selector 25 is `BcsCopyRect` |
+
+## Architecture
+
+```
+Userspace (harness / VideoToolbox-bypass)
+    │ IOConnectCall
+    ▼
+MyIntelVCSClient (IOUserClient) ── GEM buffers, PPGTT identity map
+    ▼
+MyIntelRing (execlists ELSP) ── BB_START → flush → USER_INTERRUPT
+    ▼
+VDBOX / VCS0 or VCS2 engine (MFX command stream, Gen12)
+```
+
+Source layout: `MyIntelGPU.cpp` (core/rings), `MyIntelVCSClient.cpp` (client),
+`MyIntelVCSCommand.cpp` (Gen12 MFX builders), `MyIntelMedia.cpp` (engine detect),
+`MyIntelAccelerator.cpp` (IOAccelerator attempt), `MyIntelRing.cpp` (ring/PPGTT),
+`MyIntelFramebuffer.cpp` (display / W2-1).
+
+## Hardware ground truth
+
+- **iGPU:** Intel Raptor Lake-U `8086:a7ac` rev 04, 80 EU (Iris Xe), subsystem `1025:192e`
+- **BAR0** = 16 MB MMIO regs · **BAR2** = 256 MB aperture / GMADR
+- **Display:** eDP panel @ 1920x1080 (FHD), W2-1 cross-connect
+  (`kIOFBDependentIDKey = 0x1000004DB`, `kConnectionFlags = 0x800` built-in)
+
+## License & disclaimer
+
+Research / experimental driver. Use at your own risk — kernel extensions can
+panic your machine. Always keep a bootable rescue path.

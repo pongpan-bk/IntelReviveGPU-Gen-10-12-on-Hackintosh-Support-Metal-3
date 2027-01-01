@@ -349,6 +349,7 @@ IOReturn MyIntelGPUClient::externalMethod(uint32_t selector, IOExternalMethodArg
             return kIOReturnBadArgument;
 
         MyIntelGEMBuffer *buf = (MyIntelGEMBuffer *)arguments->scalarInput[0];
+        MyIntelScopedLock lk(fProvider->getEngineLock());
 
         // Security: pointer-compare against per-client registry — never deref a
         // userspace-supplied pointer until it matches an entry we handed out.

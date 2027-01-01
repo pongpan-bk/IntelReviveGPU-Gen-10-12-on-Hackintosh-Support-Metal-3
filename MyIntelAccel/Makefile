@@ -72,8 +72,8 @@ LDFLAGS = -flto \
           -Xlinker -exported_symbols_list \
           -Xlinker $(CURDIR)/exported_symbols_accel.txt
 
-SRC = MyIntelAccel.cpp
-OBJ = MyIntelAccel.o
+SRCS = MyIntelAccel.cpp MyIntelDisplayPipe.cpp
+OBJS = MyIntelAccel.o MyIntelDisplayPipe.o
 
 # ─── Version ────────────────────────────────────────────────────────────
 # The All-in-One build passes ACCEL_VERSION=<same CFBundleVersion as the GPU>,
@@ -92,11 +92,11 @@ all: $(BINARY)
 $(BINDIR):
 	@mkdir -p $(BINDIR)
 
-$(OBJ): $(SRC)
+%.o: %.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-$(BINARY): $(OBJ) | $(BINDIR)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(KMOD_LIB)
+$(BINARY): $(OBJS) | $(BINDIR)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(KMOD_LIB)
 	@cp Contents/Info.plist $(BUNDLE)/Contents/Info.plist
 	@if [ -n "$(ACCEL_VERSION)" ] && [ -f $(BUNDLE)/Contents/Info.plist ]; then \
 	    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(ACCEL_VERSION)" $(BUNDLE)/Contents/Info.plist; \
@@ -105,4 +105,4 @@ $(BINARY): $(OBJ) | $(BINDIR)
 	fi
 
 clean:
-	rm -f $(OBJ) $(BINARY)
+	rm -f $(OBJS) $(BINARY)

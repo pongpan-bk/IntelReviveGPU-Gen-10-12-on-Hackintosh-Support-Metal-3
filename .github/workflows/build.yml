@@ -1,0 +1,223 @@
+name: Build MyIntelGPU.kext
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KEXT_NAME: MyIntelGPU
+  AGDC_NAME: MyIntelAGDC
+  ACCEL_NAME: MyIntelAccel
+  MAX_BINARY_BYTES: "220000"
+  MAC_KERNEL_SDK: ${{ github.workspace }}/MacKernelSDK
+
+jobs:
+  build:
+    name: Build + gates (x86_64)
+    # The Makefile links -arch x86_64 against MacKernelSDK/Library/x86_64/libkmod.a.
+    # macos-15-intel is the GitHub-hosted Intel image (supported until Fall 2027);
+    # macos-26-intel is the Tahoe equivalent.
+    runs-on: macos-15-intel
+
+    steps:
+    - name: Checkout (full history for the version stamp)
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Prepare MacKernelSDK
+      run: |
+        set -euo pipefail
+        git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git "$MAC_KERNEL_SDK"
+        test -f "$MAC_KERNEL_SDK/Headers/IOKit/IOService.h"
+        test -f "$MAC_KERNEL_SDK/Library/x86_64/libkmod.a"
+        echo "KERNEL_SDK_DIR=$MAC_KERNEL_SDK" >> "$GITHUB_ENV"
+
+    - name: Lint plists
+      run: |
+        set -euo pipefail
+        plutil -lint Info.plist
+        plutil -lint "$AGDC_NAME/Contents/Info.plist"
+        plutil -lint "$ACCEL_NAME/Contents/Info.plist"
+
+    - name: Reject CRLF in build inputs
+      run: |
+        set -euo pipefail
+        if grep -q $'\r' exported_symbols.txt; then
+          echo "::error file=exported_symbols.txt::CRLF detected; ld -exported_symbols_list would fail"
+          exit 1
+        fi
+        # Archived evidence (docs/, archive/, from-*/) is not a build input;
+        # only files that feed plutil/make/codesign are gated.
+        if git grep -Il $'\r' -- \
+             '*.c' '*.cc' '*.cpp' '*.h' '*.hpp' '*.m' '*.mm' '*.plist' \
+             '*.txt' '*.sh' '*.command' '*.fixed' '*.yml' '*.yaml' \
+             Makefile .gitattributes \
+             ':(exclude)docs/' ':(exclude)archive/' ':(exclude)from-kali/' ':(exclude)from-windows/'; then
+          echo "::error::CRLF detected in tracked build inputs"
+          exit 1
+        fi
+        echo "all build inputs are LF"
+
+    - name: Build kext
+      run: |
+        set -euo pipefail
+        rm -rf "$KEXT_NAME.kext" ./*.o
+        make KERNEL_SDK_DIR="$MAC_KERNEL_SDK" THIN_BRIDGE=1 -j4 2>&1 | tee /tmp/build.log
+        make version
+
+    - name: Build companion kexts
+      run: |
+        set -euo pipefail
+        VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$KEXT_NAME.kext/Contents/Info.plist")
+        echo "COMPANION_VERSION=$VERSION" >> "$GITHUB_ENV"
+        make -C "$AGDC_NAME" KERNEL_SDK_DIR="$MAC_KERNEL_SDK" AGDC_VERSION="$VERSION" clean
+        make -C "$AGDC_NAME" KERNEL_SDK_DIR="$MAC_KERNEL_SDK" AGDC_VERSION="$VERSION"
+        make -C "$ACCEL_NAME" KERNEL_SDK_DIR="$MAC_KERNEL_SDK" ACCEL_VERSION="$VERSION" clean
+        make -C "$ACCEL_NAME" KERNEL_SDK_DIR="$MAC_KERNEL_SDK" ACCEL_VERSION="$VERSION"
+        for pair in "$AGDC_NAME:$AGDC_NAME" "$ACCEL_NAME:$ACCEL_NAME"; do
+          dir=${pair%%:*}; name=${pair##*:}
+          got=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$dir/$name.kext/Contents/Info.plist")
+          [ "$got" = "$VERSION" ] || { echo "::error::$name stamped $got but main kext is $VERSION"; exit 1; }
+        done
+        echo "all three bundles stamped $VERSION"
+
+    - name: Gate - binary size
+      run: |
+        set -euo pipefail
+        BIN="${KEXT_NAME}.kext/Contents/MacOS/${KEXT_NAME}"
+        if [ ! -f "$BIN" ]; then
+          echo "::error::build produced no binary at $BIN"
+          cat /tmp/build.log
+          exit 1
+        fi
+        SIZE=$(stat -f%z "$BIN")
+        echo "binary size: ${SIZE} bytes (gate: ${MAX_BINARY_BYTES})"
+        if [ "$SIZE" -gt "$MAX_BINARY_BYTES" ]; then
+          echo "::error title=Size Gate::binary ${SIZE} bytes exceeds ${MAX_BINARY_BYTES} bytes"
+          exit 1
+        fi
+        echo "size gate OK"
+
+    - name: Gate - undefined symbols
+      run: |
+        set -euo pipefail
+        BIN="${KEXT_NAME}.kext/Contents/MacOS/${KEXT_NAME}"
+        nm -u "$BIN" > /tmp/undef.txt || true
+        if grep -Eq '__stack_chk_guard|___strlcpy_chk' /tmp/undef.txt; then
+          echo "::error title=Undefined symbols::userspace libSystem symbol leaked into the kext"
+          grep -E '__stack_chk_guard|___strlcpy_chk' /tmp/undef.txt
+          exit 1
+        fi
+        echo "undefined-symbol gate OK"
+
+    - name: Gate - required symbols
+      run: |
+        set -euo pipefail
+        BIN="${KEXT_NAME}.kext/Contents/MacOS/${KEXT_NAME}"
+        nm "$BIN" > /tmp/syms.txt
+        missing=0
+        for sym in _kmod_info _VblankEvent; do
+          if grep -Eq "[[:space:]]${sym}$" /tmp/syms.txt; then
+            echo "found $sym"
+          else
+            echo "::error::required symbol $sym missing from $BIN"
+            missing=1
+          fi
+        done
+        exit "$missing"
+
+    - name: Gate - architecture and no packaged plugins
+      run: |
+        set -euo pipefail
+        BIN="${KEXT_NAME}.kext/Contents/MacOS/${KEXT_NAME}"
+        file "$BIN" | tee /tmp/kext-file.txt
+        grep -q 'x86_64' /tmp/kext-file.txt
+        # Metal/VA/GL drivers are Apple's (Info.plist points at AppleIntelICL*);
+        # a kext-local bundle is dead weight and must not be repackaged.
+        PLUGINS="${KEXT_NAME}.kext/Contents/PlugIns"
+        if [ -d "$PLUGINS" ] && [ -n "$(ls -A "$PLUGINS")" ]; then
+          echo "::error title=Bundle Gate::kext ships PlugIns content; plugins belong to Apple's stack"
+          find "$PLUGINS" | tee /tmp/plugins.txt
+          exit 1
+        fi
+        echo "architecture gate OK, no packaged plugins"
+
+    - name: Gate - companion kexts
+      run: |
+        set -euo pipefail
+        for pair in "$AGDC_NAME:$AGDC_NAME" "$ACCEL_NAME:$ACCEL_NAME"; do
+          dir=${pair%%:*}; name=${pair##*:}
+          BIN="$dir/$name.kext/Contents/MacOS/$name"
+          echo "== $name =="
+          if [ ! -f "$BIN" ]; then
+            echo "::error::$BIN missing"
+            exit 1
+          fi
+          file "$BIN"
+          file "$BIN" | grep -q 'x86_64'
+          SIZE=$(stat -f%z "$BIN")
+          echo "binary size: ${SIZE} bytes (gate: ${MAX_BINARY_BYTES})"
+          if [ "$SIZE" -gt "$MAX_BINARY_BYTES" ]; then
+            echo "::error title=Size Gate::$name ${SIZE} exceeds ${MAX_BINARY_BYTES}"
+            exit 1
+          fi
+          nm "$BIN" > "/tmp/${name}.syms"
+          if ! grep -Eq '[[:space:]]_kmod_info$' "/tmp/${name}.syms"; then
+            echo "::error::$name is missing _kmod_info"
+            exit 1
+          fi
+          if grep -Eq '__stack_chk_guard|___strlcpy_chk' "/tmp/${name}.syms"; then
+            echo "::error::$name has a userspace libSystem symbol"
+            exit 1
+          fi
+          if grep -q 'OSBundleRequired' "$dir/Contents/Info.plist"; then
+            echo "::error::$name Info.plist declares OSBundleRequired"
+            exit 1
+          fi
+        done
+        if grep -rn 'undefined dynamic_lookup' "$AGDC_NAME/Makefile" "$ACCEL_NAME/Makefile"; then
+          echo "::error::dynamic_lookup is forbidden in companion kexts"
+          exit 1
+        fi
+        echo "companion gates OK"
+
+    - name: Codesign kext
+      run: codesign -s - --force "$KEXT_NAME.kext"
+
+    - name: Package kext (ditto keeps the bundle layout)
+      run: |
+        set -euo pipefail
+        rm -f "${KEXT_NAME}-kext.zip"
+        ditto -c -k --sequesterRsrc --keepParent "${KEXT_NAME}.kext" "${KEXT_NAME}-kext.zip"
+        ls -la "${KEXT_NAME}-kext.zip"
+
+    - name: Upload kext artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: MyIntelGPU-kext
+        path: MyIntelGPU-kext.zip
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Build log summary
+      if: always()
+      run: |
+        if [ -f /tmp/build.log ]; then
+          {
+            echo "## Build Log"
+            echo ""
+            echo '```'
+            cat /tmp/build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:|warning:" /tmp/build.log | head -50 || true
+        else
+          echo "(no build log)" >> "$GITHUB_STEP_SUMMARY"
+        fi

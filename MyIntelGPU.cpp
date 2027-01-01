@@ -39,7 +39,7 @@
  * Without source code these strings cannot be removed or altered. */
 static const char kMyIntelGPUCredits[] =
     "MyIntelGPU v" MYINTELGPU_BUNDLE_VERSION " | First Custom iGPU Driver for Intel Core 5 120U on macOS\n"
-    "Author: pongpan-bk | https://github.com/pongpan-bk/IntelReviveGPU-Gen-10-12-on-Hackintosh-Support-Metal-3\n";
+    "Author: pongpan-bk\n";
 
 /* 2.0.224: early-boot progress marker (see MyIntelGPU.hpp).
  * Persists the last startup phase to NVRAM so a hard boot hang can be
@@ -497,6 +497,12 @@ void MyIntelGPU::free() {
         fEdidNotifier->remove();
         fEdidNotifier->release();
         fEdidNotifier = NULL;
+    }
+    if (fEdidTimer) {
+        fEdidTimer->cancelTimeout();
+        /* workloop may already be gone in abort/free path */
+        fEdidTimer->release();
+        fEdidTimer = NULL;
     }
     if (fDelayedDumpTimer) {
         fDelayedDumpTimer->release();
@@ -2106,10 +2112,8 @@ IOReturn MyIntelGPU::sDelayedDumpArmAction(OSObject *owner, void *arg0, void *ar
  * ColorSync build a real profile instead of the FFFFFFFF fallback.
  * NOTE: node name carries suffix (AppleDisplay-<vendor>-<regid>) —
  * match by PREFIX, not equality. */
-#if MYINTEL_THIN_BRIDGE
-/* Thin build has no MyIntelFramebuffer: the native IONDRV display chain is
- * the only place WindowServer can read panel identity from. Set every key
- * IODisplay consumes, including the explicit product name. */
+/* Set every key IODisplay/WindowServer consumes, including explicit product
+ * name. Unconditional for all build modes (THIN_BRIDGE and full). */
 static void setThinDisplayIdentity(IORegistryEntry *node, OSData *edidData, OSData *flagsData) {
     if (!node)
         return;
@@ -2133,7 +2137,6 @@ static void setThinDisplayIdentity(IORegistryEntry *node, OSData *edidData, OSDa
         name->release();
     }
 }
-#endif
 
 bool MyIntelGPU::injectEDIDOnce(void) {
     /* Real panel EDID: KDB0924 / KD156N2930A02 (15.3\" 1920x1080 DP).
@@ -2152,67 +2155,11 @@ bool MyIntelGPU::injectEDIDOnce(void) {
         0x00, 0x4B, 0x44, 0x31, 0x35, 0x36, 0x4E, 0x32, 0x39, 0x33, 0x30, 0x41, 0x30, 0x32, 0x00, 0x03};
 
 #if MYINTEL_THIN_BRIDGE
+    /* Thin bridge has no our-framebuffer chain to satisfy. Once legacy EDID is
+     * confirmed injected, avoid repeated registry scans from timer/notifier. */
     if (fEdidLegacyDone)
         return true;
-    OSData *edidData = OSData::withBytes(edid, sizeof(edid));
-    if (!edidData)
-        return false;
-    const UInt8 connFlags[] = {0x00, 0x00, 0x08, 0x00}; /* 0x800 LE */
-    OSData *flagsData = OSData::withBytes(connFlags, sizeof(connFlags));
-    bool done = false;
-
-    IORegistryEntry *display0 = NULL;
-    const char *fbPaths[2] = {"IOService:/AppleACPIPlatformExpert/PC00/AppleACPIPCI/IGPU@2/.Display_boot/display0",
-                              "IOService:/AppleACPIPlatformExpert/PC00/AppleACPIPCI/GFX0@2/.Display_boot/display0"};
-    for (int i = 0; i < 2 && !display0; i++)
-        display0 = IORegistryEntry::fromPath(fbPaths[i], gIOServicePlane);
-    if (display0) {
-        setThinDisplayIdentity(display0, edidData, flagsData);
-        IORegistryIterator *childIter = IORegistryIterator::iterateOver(display0, gIOServicePlane);
-        if (childIter) {
-            IORegistryEntry *child;
-            childIter->reset();
-            while ((child = childIter->getNextObject()) != NULL) {
-                const char *nm = child->getName(gIOServicePlane);
-                if (nm && strncmp(nm, "AppleDisplay", 12) == 0)
-                    setThinDisplayIdentity(child, edidData, flagsData);
-            }
-            childIter->release();
-        }
-        display0->release();
-        done = true;
-    }
-
-    if (!done) {
-        IORegistryEntry *prov = getProvider();
-        IORegistryIterator *iter =
-            prov ? IORegistryIterator::iterateOver(prov, gIOServicePlane, kIORegistryIterateRecursively) : NULL;
-        if (iter) {
-            IORegistryEntry *obj = NULL;
-            iter->reset();
-            while ((obj = iter->getNextObject()) != NULL) {
-                const char *nm = obj->getName(gIOServicePlane);
-                if (nm && strncmp(nm, "AppleDisplay", 12) == 0) {
-                    setThinDisplayIdentity(obj, edidData, flagsData);
-                    done = true;
-                    break;
-                }
-            }
-            iter->release();
-        }
-    }
-
-    if (flagsData)
-        flagsData->release();
-    edidData->release();
-    if (done) {
-        fEdidLegacyDone = true;
-        if (fEdidTimer)
-            fEdidTimer->cancelTimeout();
-    }
-    return done;
 #else
-#if !MYINTEL_THIN_BRIDGE
     /* Fast path: once the live legacy display node is known-good, avoid
      * repeated registry scans on every timer/notifier callback. Strategy 3
      * (our late FB chain) still runs below until satisfied. */
@@ -2243,8 +2190,7 @@ bool MyIntelGPU::injectEDIDOnce(void) {
                             }
                             missing++;
                             if (fEdidDebug)
-                                IOLog("EDID ours %s\n",
-                                      obj->getName(gIOServicePlane));
+                                IOLog("EDID ours %s\n", obj->getName(gIOServicePlane));
                         }
                     }
                     ourIter->release();
@@ -2264,102 +2210,96 @@ bool MyIntelGPU::injectEDIDOnce(void) {
     }
 #endif
 
-
     OSData *edidData = OSData::withBytes(edid, sizeof(edid));
     if (!edidData)
         return false;
+
+    const UInt8 connFlags[] = {0x00, 0x00, 0x08, 0x00}; /* 0x800 LE */
+    OSData *flagsData = OSData::withBytes(connFlags, sizeof(connFlags));
 
     bool legacyDone = false;
     bool oursDone = false;
 
     /* Strategy 1: Navigate directly to .Display_boot/display0.
      * Node name differs across boots/OC configs (GFX0@2 vs IGPU@2) —
-     * try both, first hit wins. */
+     * try both, first hit wins. Inject display0, then inject any
+     * AppleDisplay* child. legacyDone becomes true ONLY when at least one
+     * AppleDisplay child under .Display_boot/display0 was injected; if the
+     * child has not been born yet, return not-done so the 500ms timer retries. */
     IORegistryEntry *display0 = NULL;
     const char *fbPaths[2] = {"IOService:/AppleACPIPlatformExpert/PC00/AppleACPIPCI/IGPU@2/.Display_boot/display0",
                               "IOService:/AppleACPIPlatformExpert/PC00/AppleACPIPCI/GFX0@2/.Display_boot/display0"};
     for (int i = 0; i < 2 && !display0; i++)
         display0 = IORegistryEntry::fromPath(fbPaths[i], gIOServicePlane);
-    /* WindowServer reads both size AND connection type from IODisplayConnect:
-     * building-in (kIOConnectionBuiltIn = 0x800) tells CoreDisplay this is an
-     * internal panel, so it picks the physical size (34x19cm) from the EDID
-     * detailed timing descriptor instead of the 72 DPI fallback (677mm).
-     * Without the flag the panel is treated as an external display and the
-     * size is ignored -> 30.6" forever. (Boot 06:21/06:31 proof: EDID landed
-     * on IODisplayConnect but flags stayed <00000000>.) */
-    const UInt8 connFlags[] = {0x00, 0x00, 0x08, 0x00}; /* 0x800 LE */
-    OSData *flagsData = OSData::withBytes(connFlags, sizeof(connFlags));
     if (display0) {
-        display0->setProperty("IODisplayEDID", edidData);
-        if (flagsData)
-            display0->setProperty("IODisplayConnectFlags", flagsData);
-        OSNumber *vid = OSNumber::withNumber((uint32_t)0x2C82, 32);
-        OSNumber *pid = OSNumber::withNumber((uint32_t)0x0924, 32);
-        if (vid) {
-            display0->setProperty("DisplayVendorID", vid);
-            vid->release();
-        }
-        if (pid) {
-            display0->setProperty("DisplayProductID", pid);
-            pid->release();
-        }
-
-        /* Also set on AppleDisplay child if present */
+        setThinDisplayIdentity(display0, edidData, flagsData);
+        uint32_t appleCount = 0;
         IORegistryIterator *childIter = IORegistryIterator::iterateOver(display0, gIOServicePlane);
         if (childIter) {
             IORegistryEntry *child;
             childIter->reset();
             while ((child = childIter->getNextObject()) != NULL) {
-                child->setProperty("IODisplayEDID", edidData);
-                if (flagsData)
-                    child->setProperty("IODisplayConnectFlags", flagsData);
+                const char *nm = child->getName(gIOServicePlane);
+                if (nm && strncmp(nm, "AppleDisplay", 12) == 0) {
+                    setThinDisplayIdentity(child, edidData, flagsData);
+                    appleCount++;
+                }
             }
             childIter->release();
         }
-
         display0->release();
-        legacyDone = true;
+        legacyDone = (appleCount > 0);
     }
 
     /* Strategy 2: Fallback — recurse OUR OWN provider subtree (PCI GFX nub).
-     * .Display_boot/display0/AppleDisplay are descendants of that nub.
-     * Global-plane iteration never reaches these deep IONDRV nodes. */
+     * Accept ONLY AppleDisplay nodes whose parent chain contains .Display_boot
+     * and does NOT contain MyIntelGPU or MyIntelFramebuffer. This prevents
+     * matching our own early-created framebuffer branch (which can appear
+     * before .Display_boot) and wrongly cancelling the retry timer. */
     if (!legacyDone) {
         IORegistryEntry *prov = getProvider();
         IORegistryIterator *iter =
             prov ? IORegistryIterator::iterateOver(prov, gIOServicePlane, kIORegistryIterateRecursively) : NULL;
-        bool injected = false;
         if (iter) {
             IORegistryEntry *obj = NULL;
             iter->reset();
             while ((obj = iter->getNextObject()) != NULL) {
                 const char *nm = obj->getName(gIOServicePlane);
-                if (nm && strncmp(nm, "AppleDisplay", 12) == 0) {
-                    obj->setProperty("IODisplayEDID", edidData);
-                    if (flagsData)
-                        obj->setProperty("IODisplayConnectFlags", flagsData);
-                    OSNumber *vid = OSNumber::withNumber((uint32_t)0x2C82, 32);
-                    OSNumber *pid = OSNumber::withNumber((uint32_t)0x0924, 32);
-                    if (vid) {
-                        obj->setProperty("DisplayVendorID", vid);
-                        vid->release();
+                if (!nm || strncmp(nm, "AppleDisplay", 12) != 0)
+                    continue;
+
+                bool hasBoot = false;
+                bool hasOwn = false;
+                IORegistryEntry *cur = obj;
+                for (int depth = 0; cur && depth < 16; depth++) {
+                    IORegistryEntry *parent = cur->getParentEntry(gIOServicePlane);
+                    if (!parent)
+                        break;
+                    const char *pn = parent->getName(gIOServicePlane);
+                    if (pn) {
+                        if (strncmp(pn, "MyIntelFramebuffer", 18) == 0 || strncmp(pn, "MyIntelGPU", 10) == 0) {
+                            hasOwn = true;
+                            break;
+                        }
+                        if (strcmp(pn, ".Display_boot") == 0)
+                            hasBoot = true;
                     }
-                    if (pid) {
-                        obj->setProperty("DisplayProductID", pid);
-                        pid->release();
-                    }
-                    injected = true;
+                    cur = parent;
+                }
+
+                if (hasBoot && !hasOwn) {
+                    setThinDisplayIdentity(obj, edidData, flagsData);
                     legacyDone = true;
                     break;
                 }
             }
             iter->release();
         }
-        if (!injected && fEdidDebug)
+        if (!legacyDone && fEdidDebug)
             IOLog("EDID no AppleDisp\n");
     }
 
-   /* Strategy 3: OUR late-registered chain — display0 under
+    /* Strategy 3: OUR late-registered chain — display0 under
      * MyIntelFramebuffer appears ~t+30s via deferred start; keep
      * rescheduling until it exists and carries our panel EDID. */
 #if !MYINTEL_THIN_BRIDGE
@@ -2397,11 +2337,15 @@ bool MyIntelGPU::injectEDIDOnce(void) {
     oursDone = true;
 #endif
 
-    edidData->release();
     if (flagsData)
         flagsData->release();
-    if (legacyDone)
+    edidData->release();
+    if (legacyDone) {
         fEdidLegacyDone = true;
+        if (fEdidDebug)
+            IOLog("EDID legacyDone\n");
+    }
+
 #if !MYINTEL_THIN_BRIDGE
     bool done = legacyDone && (!fDisplayFramebuffer || oursDone);
 #else
@@ -2410,7 +2354,6 @@ bool MyIntelGPU::injectEDIDOnce(void) {
     if (done && fEdidTimer)
         fEdidTimer->cancelTimeout();
     return done;
-#endif
 }
 
 bool MyIntelGPU::sEdidPublished(void *target, void *refCon, IOService *newService, IONotifier *notifier) {
@@ -2421,9 +2364,14 @@ bool MyIntelGPU::sEdidPublished(void *target, void *refCon, IOService *newServic
     if (!self || self->fStopping) {
         return true;
     }
-    bool done = self->injectEDIDOnce();
-    if (done && self->fEdidTimer)
-        self->fEdidTimer->cancelTimeout();
+    /* Notifier can fire off the workloop; do not mutate timer/inject from
+     * foreign context. Nudge the workloop timer and let sEdidTimerFired()
+     * perform injection on the workloop. */
+    if (self->fEdidLegacyDone)
+        return true;
+    self->fEdidRetries = 0;
+    if (self->fEdidTimer)
+        self->fEdidTimer->setTimeoutMS(1);
     return true;
 }
 
@@ -2439,7 +2387,7 @@ void MyIntelGPU::sEdidTimerFired(OSObject *owner, IOTimerEventSource *sender) {
      * Re-arm every 0.5s so a late-born .Display_boot/display0 node is still
      * caught — WindowServer only allows a ~1.5s window between node birth
      * and size lock-in (boot evidence 06:21/06:31: inject lost by 0.3-0.9s). */
-    if (self->injectEDIDOnce()) {
+    if (self->fEdidLegacyDone || self->injectEDIDOnce()) {
         if (sender)
             sender->cancelTimeout();
         return;
@@ -2455,8 +2403,12 @@ void MyIntelGPU::sEdidTimerFired(OSObject *owner, IOTimerEventSource *sender) {
 }
 
 void MyIntelGPU::armEDIDPassthrough(void) {
+    if (fEdidLegacyDone)
+        return;
     if (fEdidTimer) {
-        IOLog("EDID arm\n");
+        /* Already armed (possibly exhausted). Nudge it; timer handler owns retry policy. */
+        fEdidRetries = 0;
+        fEdidTimer->setTimeoutMS(1000);
         return;
     }
     fEdidDebug = false;
@@ -2473,11 +2425,13 @@ void MyIntelGPU::armEDIDPassthrough(void) {
         fEdidTimer = NULL;
         return;
     }
-    fEdidTimer->setTimeoutMS(1000);
     fEdidRetries = 0;
     fEdidLegacyDone = false;
-    fEdidNotifier = addMatchingNotification(gIOFirstPublishNotification, serviceMatching("AppleDisplay"),
-                                            &MyIntelGPU::sEdidPublished, this);
+    fEdidTimer->setTimeoutMS(1000);
+    if (!fEdidNotifier) {
+        fEdidNotifier = addMatchingNotification(gIOFirstPublishNotification, serviceMatching("AppleDisplay"),
+                                                &MyIntelGPU::sEdidPublished, this);
+    }
 }
 
 void MyIntelGPU::armPlaneSelfTest(void) {
@@ -4187,18 +4141,11 @@ bool MyIntelGPU::rpsInitHardware(void) {
     unsigned int norps = 0;
     bool disabled = PE_parse_boot_argn("-myigpu_norps", &norps, sizeof(norps)) ||
                     (PE_parse_boot_argn("myigpu_norps", &norps, sizeof(norps)) && norps != 0);
-    unsigned int rpsOn = 0;
-    bool requested = PE_parse_boot_argn("myigpu_rps", &rpsOn, sizeof(rpsOn)) && rpsOn != 0;
-    if (!requested)
-        requested = PE_parse_boot_argn("-myigpu_rps", &rpsOn, sizeof(rpsOn));
-    if (disabled || !requested) {
-        if (disabled) {
-            IODebug("RPS: disabled by -myigpu_norps");
-            setProperty("RPS-Status", "DISABLED (boot-arg)");
-        } else {
-            IODebug("RPS: disabled by default (firmware-managed)");
-            setProperty("RPS-Status", "DISABLED (default firmware-managed)");
-        }
+    unsigned int rpsOff = 0;
+    bool explicitlyDisabled = PE_parse_boot_argn("myigpu_rps", &rpsOff, sizeof(rpsOff)) && rpsOff == 0;
+    if (disabled || explicitlyDisabled) {
+        IODebug("RPS: disabled by boot-arg (-myigpu_norps or myigpu_rps=0)");
+        setProperty("RPS-Status", "DISABLED (boot-arg)");
         return false;
     }
 
@@ -4278,7 +4225,7 @@ bool MyIntelGPU::rpsInitHardware(void) {
 
     fRpsEnabled = true;
 
-    setProperty("RPS-Status", "ENABLED");
+    setProperty("RPS-Status", "ENABLED (default-on)");
     setProperty("RPS-RP0-MHz", rp0Mhz, 32);
     setProperty("RPS-RP1-MHz", rp1Mhz, 32);
     setProperty("RPS-RPn-MHz", rpnMhz, 32);
@@ -4905,6 +4852,10 @@ cleanup_vcs_gem:
         gemBufferDestroy(fGemRingVCS2, (uint32_t *)fGsm, &MyIntelGPU::ggttInvalidateTrampoline, this);
         fGemRingVCS2 = NULL;
     }
+    if (fRingVCS) {
+        ringDestroy(fRingVCS, fRingCallbacks);
+        fRingVCS = NULL;
+    }
     if (fGemRingVCS) {
         gemBufferDestroy(fGemRingVCS, (uint32_t *)fGsm, &MyIntelGPU::ggttInvalidateTrampoline, this);
         fGemRingVCS = NULL;
@@ -4912,6 +4863,10 @@ cleanup_vcs_gem:
     /* Fall through */
 
 cleanup_bcs_gem:
+    if (fRingBCS) {
+        ringDestroy(fRingBCS, fRingCallbacks);
+        fRingBCS = NULL;
+    }
     if (fGemRingBCS) {
         gemBufferDestroy(fGemRingBCS, (uint32_t *)fGsm, &MyIntelGPU::ggttInvalidateTrampoline, this);
         fGemRingBCS = NULL;
@@ -6423,6 +6378,12 @@ bool MyIntelGPU::start(IOService *provider) {
      */
     fPCIDevice->retain();
 
+    /* Stats.app / system profilers expect a PCI "model" OSData (C-string incl.
+     * NUL). Set only when missing to avoid clobbering platform-provided value. */
+    if (!fPCIDevice->getProperty("model")) {
+        fPCIDevice->setProperty("model", (void *)"Intel Iris Xe Graphics", 23);
+    }
+
     /*
      * Enable PCI Memory Space + Bus Mastering
      *
@@ -7051,8 +7012,6 @@ void MyIntelGPU::stop(IOService *provider) {
     IODebug("stop() — releasing resources");
     mygpuProgress("stop:enter");
 
-    rpsDisableHardware();
-
     /* 2.0.223: final evidence snapshot before teardown — catches the
      * kext-unload path during the display mode shutdown. */
     IOLog("STOP %llu %llu %llu %llu %u %u\n",
@@ -7085,6 +7044,9 @@ void MyIntelGPU::stop(IOService *provider) {
         fInterruptEventSource = NULL;
         IODebug("stop(): engine interrupt source removed + released");
     }
+
+    /* Safe now: IRQ handler cannot race RPS timer/lock teardown. */
+    rpsDisableHardware();
 
     /*
      * Aperture / MMIO / GSM teardown moved to the END of stop() (just before
@@ -7162,6 +7124,24 @@ void MyIntelGPU::stop(IOService *provider) {
         fVblankTimer->release();
         fVblankTimer = NULL;
         IODebug("stop(): vblank ticker cancelled");
+    }
+
+    /* EDID notifier/timer can touch registry + timer state; stop them before
+     * releasing workloop/other display objects. */
+    if (fEdidNotifier) {
+        fEdidNotifier->remove();
+        fEdidNotifier->release();
+        fEdidNotifier = NULL;
+        IODebug("stop(): EDID notifier removed");
+    }
+    if (fEdidTimer) {
+        fEdidTimer->cancelTimeout();
+        if (fWorkLoop) {
+            fWorkLoop->removeEventSource(fEdidTimer);
+        }
+        fEdidTimer->release();
+        fEdidTimer = NULL;
+        IODebug("stop(): EDID timer cancelled");
     }
 
     /* Plane self-test teardown: plane may be bound to our GEM buffer —

@@ -1,4 +1,75 @@
-.DS_Store
-*.o
+# Build artifacts
 build/
-!libmyintelcore.a
+*.kext/
+*.o
+*.dSYM
+*.log
+
+# macOS specific
+.DS_Store
+
+# Info.plist backups
+Info.plist.bak*
+Info.plist.zip
+
+# IDE/Editor folders
+.vscode/
+.idea/
+
+# OpenCode session state
+.omo/
+qa/
+.playwright-mcp/
+
+# Python bytecode caches from tools/
+__pycache__/
+
+# AppleDouble junk from exFAT/USB round-trips
+._*
+
+# Local reference dumps (large, machine-specific)
+reference/
+opencode.exe 
+
+# Local-only reference material (third-party Intel MFX headers, ~780 KB) and
+# ad-hoc boot/hang log miners: kept on disk, never part of the build.
+harness/
+tools/mine_*.sh
+
+# Owner local archive: moved data folders + journal, kept on disk only,
+# never tracked (build/CI do not need them).
+/ETC/
+WORK_MEMORY.md
+.opencode/
+.godmode/
+MyIntelGPUMTLDriver.bundle/
+IntelXeMetal.bundle/
+# built Metal plugin binary (staged bundle keeps only Info.plist + .gitkeep)
+tools/gpubundles/MyIntelGPUMTLDriver.bundle/Contents/MacOS/MyIntelGPUMTLDriver
+
+# Internal notes and configs (never commit)
+.ua/
+.archive-compare/
+oh-my-opencode-slim.json
+WORK_MEMORY_REPLY.md
+
+# Generic bundle and binary exclusions
+*.bundle/
+
+# Local bundle binary backups (never commit)
+archive/local-backups/
+
+# Build artifacts & local workspace files
+*.o
+*.kext/
+*.bundle/
+build/
+**/build/
+.slim/
+.debug-journal.md
+compile_commands.json
+oh-my-opencode-slim.json
+MyIntelGPU-Public/
+archive/
+
+Custom Video Post-Processing (VEBOX) CLI/
